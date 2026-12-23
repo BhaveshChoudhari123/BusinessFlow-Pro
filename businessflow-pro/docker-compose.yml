@@ -1,0 +1,137 @@
+name: businessflow-pro
+x-app: &app
+  build: ./backend
+  image: businessflow-pro-local
+  restart: unless-stopped
+  volumes:
+    - credentials:/run/flow:ro
+    - demo:/demo
+  environment: &appenv
+    APP_URL: ${APP_URL:-http://localhost:8080}
+    APP_ENV: ${APP_ENV:-development}
+    SECRET_KEY: ${SECRET_KEY:-}
+    DATABASE_URL: ${DATABASE_URL:-}
+    DEMO_PATH: /demo/demo-access.txt
+    SESSION_EXPIRY: ${SESSION_EXPIRY:-43200}
+    MAX_UPLOAD_SIZE: ${MAX_UPLOAD_SIZE:-5242880}
+    RATE_LIMIT: ${RATE_LIMIT:-600}
+    RATE_LIMIT_AUTH: ${RATE_LIMIT_AUTH:-20}
+    SMTP_HOST: ${SMTP_HOST:-mailpit}
+    SMTP_PORT: ${SMTP_PORT:-1025}
+    SMTP_USERNAME: ${SMTP_USERNAME:-}
+    SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+    SMTP_TLS: ${SMTP_TLS:-0}
+    EMAIL_FROM: ${EMAIL_FROM:-flow@example.org}
+    AI_PROVIDER: ${AI_PROVIDER:-builtin}
+    OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2}
+    AI_ENDPOINT: ${AI_ENDPOINT:-}
+    AI_MODEL: ${AI_MODEL:-}
+    OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+    WEBHOOK_COMPANY: ${WEBHOOK_COMPANY:-}
+  extra_hosts: ["host.docker.internal:host-gateway"]
+services:
+  init:
+    image: python:3.12-alpine
+    environment:
+      OVERRIDE: ${POSTGRES_PASSWORD:-}
+    volumes: ["credentials:/run/flow", "demo:/demo"]
+    command:
+      - python
+      - -c
+      - |
+        import secrets, pathlib, os
+        for name in ('secret','rootpass','dbpass'):
+            path=pathlib.Path('/run/flow',name)
+            if not path.exists():
+                path.write_text((os.getenv('OVERRIDE') if name=='dbpass' else '') or secrets.token_hex(32))
+                path.chmod(0o444)
+        os.chown('/demo',10001,10001)
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    depends_on: {init: {condition: service_completed_successfully}}
+    environment:
+      POSTGRES_DB: businessflow
+      POSTGRES_PASSWORD_FILE: /run/flow/rootpass
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - credentials:/run/flow:ro
+      - ./scripts/init.sh:/docker-entrypoint-initdb.d/01-flow.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d businessflow"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+  backend:
+    <<: *app
+    depends_on: {db: {condition: service_healthy}}
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request as u;u.urlopen('http://localhost:8000/health/ready')"]
+      interval: 10s
+      timeout: 6s
+      retries: 20
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD","wget","-q","-O","/dev/null","http://127.0.0.1/"]
+      interval: 10s
+      retries: 15
+  nginx:
+    image: nginx:1.28-alpine
+    ports: ["127.0.0.1:${WEB_PORT:-8080}:80"]
+    restart: unless-stopped
+    volumes: ["./infrastructure/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro"]
+    depends_on:
+      backend: {condition: service_healthy}
+      frontend: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD","wget","-q","-O","/dev/null","http://127.0.0.1/health/ready"]
+      interval: 15s
+      retries: 5
+  worker:
+    <<: *app
+    healthcheck:
+      test: ["CMD","python","entry.py","python","-m","app.jobs","worker"]
+      interval: 60s
+      timeout: 20s
+      retries: 3
+    command: ["python","-m","app.worker"]
+    depends_on: {backend: {condition: service_healthy}}
+  scheduler:
+    <<: *app
+    healthcheck:
+      test: ["CMD","python","entry.py","python","-m","app.jobs","scheduler"]
+      interval: 60s
+      timeout: 20s
+      retries: 3
+    command: ["python","-m","app.worker","schedule"]
+    depends_on: {backend: {condition: service_healthy}}
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD","redis-cli","ping"]
+      interval: 15s
+  mailpit:
+    image: axllent/mailpit:v1.22
+    restart: unless-stopped
+    ports: ["127.0.0.1:${MAIL_PORT:-8025}:8025"]
+  backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    depends_on: {db: {condition: service_healthy}}
+    volumes: ["credentials:/run/flow:ro", "${BACKUP_DIRECTORY:-./backups}:/backups"]
+    entrypoint: ["sh","/daily.sh"]
+    configs:
+      - source: backup_script
+        target: /daily.sh
+volumes:
+  pgdata:
+  credentials:
+  demo:
+configs:
+  backup_script:
+    file: ./scripts/daily.sh

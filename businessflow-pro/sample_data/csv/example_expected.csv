@@ -1,0 +1,4 @@
+﻿name,gross,date,method
+DEMO-COD,40000,2025-01-01,Cash on Delivery
+DEMO-B,600000,2025-01-01,UPI
+DEMO-C,360000,2025-01-01,Bank Transfer
